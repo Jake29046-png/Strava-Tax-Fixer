@@ -8,9 +8,42 @@ let webBridge = null;
 let currentHandle = null;
 let currentFilename = null;
 let currentSummary = null;
+let currentFile = null;
+let activityType = null;  // what was picked on the launch screen
+let legs = [];            // multisport only: [{sport, summary, values, initial}]
+let currentLeg = 0;
 let pendingWorkingHandle = null; // set by preview/save after a successful apply_edits
 
 const $ = (id) => document.getElementById(id);
+
+const ADVANCED_IDS = ['f_elevation', 'f_hr', 'f_cadence', 'f_power', 'f_calories'];
+// Every field a leg has its own value for. The start time (f_start) is kept
+// apart, because it belongs to the whole activity.
+const FIELD_IDS = ['f_distance', 'f_pool', 'f_duration', ...ADVANCED_IDS];
+const initialValues = {}; // field id -> text the form was filled with
+
+// Fields that don't apply to a sport. They're hidden and never saved.
+const HIDDEN_FIELDS = {
+  swim: ['f_elevation', 'f_power'],
+  transition: ['f_pool', 'f_cadence', 'f_power'],
+};
+const hiddenFields = (sport) => HIDDEN_FIELDS[sport] || ['f_pool'];
+
+// Saved copies start a minute earlier unless another start time is typed, so
+// Strava doesn't reject the re-upload as a duplicate of the original.
+const START_SHIFT_S = -60;
+let originalStart = null; // 'YYYY-MM-DD HH:MM:SS', or null if the file has none
+
+const currentSport = () => (legs.length ? legs[currentLeg].sport : activityType);
+
+// Swims are measured in metres, everything else in km.
+const distanceText = (km, sport) => (sport === 'swim' ? String(Math.round(km * 1000)) : km.toFixed(2));
+const distanceLabel = (km, sport) => distanceText(km, sport) + (sport === 'swim' ? ' m' : ' km');
+const distanceToKm = (text, sport) => Number(text) / (sport === 'swim' ? 1000 : 1);
+
+// FIT stores pool length in metres, with a flag for pools measured in yards.
+const poolUnit = (s) => (s.pool_in_yards ? { name: 'yd', metres: 0.9144 } : { name: 'm', metres: 1 });
+const poolText = (s) => (s.pool_length_m ? String(Number((s.pool_length_m / poolUnit(s).metres).toFixed(2))) : '');
 
 function log(msg) {
   const el = $('log');
@@ -60,6 +93,135 @@ import web_bridge
   }
 }
 
+// ----------------------------------------------------------- activity type
+
+const TYPE_NAMES = { run: 'Run', ride: 'Ride', swim: 'Swim', multisport: 'Multisport', other: 'Other' };
+const LEG_NAMES = { run: 'Run', ride: 'Ride', swim: 'Swim', transition: 'Transition', walk: 'Walk', hike: 'Hike', other: 'Other' };
+
+function showType(type) {
+  activityType = type;
+  $('typeName').textContent = TYPE_NAMES[type];
+  document.querySelectorAll('.type-btn').forEach(b => b.setAttribute('aria-pressed', b.dataset.type === type));
+}
+
+document.querySelectorAll('.type-btn').forEach(btn => btn.addEventListener('click', () => {
+  const wasMulti = activityType === 'multisport';
+  const oldSport = currentSport();
+  showType(btn.dataset.type);
+  $('typeScreen').hidden = true;
+  // Switching to or from multisport changes how an open file is split up.
+  if (currentFile && wasMulti !== (activityType === 'multisport')) handleFile(currentFile);
+  else changeSport(oldSport);
+}));
+$('changeTypeBtn').addEventListener('click', () => { $('typeScreen').hidden = false; });
+
+// Shows the fields, labels and units that suit a sport.
+function applySportToForm(s, sport) {
+  const swim = sport === 'swim';
+  const hidden = hiddenFields(sport);
+  FIELD_IDS.forEach(id => { $(id).closest('.field-row').hidden = hidden.includes(id); });
+  $('elevationHint').hidden = hidden.includes('f_elevation');
+  const label = (id, text) => { $(id).closest('.field-row').querySelector('label').textContent = text; };
+  label('f_distance', `New total distance (${swim ? 'm' : 'km'})`);
+  label('f_cadence', swim ? 'Target avg stroke rate' : 'Target avg cadence');
+
+  const hasPool = !!(s && s.pool_length_m);
+  label('f_pool', `Pool length (${s ? poolUnit(s).name : 'm'})`);
+  $('f_pool').disabled = !!s && !hasPool;
+  $('f_pool').placeholder = s && !hasPool ? 'Not in file' : '';
+  $('poolHint').hidden = !swim;
+  $('poolHint').textContent = s && !hasPool
+    ? "This file doesn't record a pool length, so edit the distance instead."
+    : 'Changing the pool length updates the distance to match the lengths you swam.';
+}
+
+// Switches the open file to another single sport, keeping what's been typed.
+function changeSport(oldSport) {
+  const s = currentSummary;
+  const sport = currentSport();
+  applySportToForm(s, sport);
+  if (!s) return;
+  const typed = editedValue('f_distance');
+  const km = distanceToKm(typed, oldSport);
+  initialValues.f_distance = distanceText(s.distance_km, sport);
+  $('f_distance').value = typed && Number.isFinite(km) ? distanceText(km, sport) : initialValues.f_distance;
+  showStats(s);
+  updatePaceReadout();
+}
+
+function showNotice(text) {
+  $('typeNotice').textContent = text;
+  $('typeNotice').hidden = !text;
+}
+
+// -------------------------------------------------------- multisport legs
+
+function readFields() {
+  return Object.fromEntries(FIELD_IDS.map(id => [id, $(id).value]));
+}
+
+// Remembers what's typed for the leg on screen before showing another one.
+function stashLeg() {
+  if (legs.length) legs[currentLeg].values = readFields();
+}
+
+function legEdited(leg) {
+  return FIELD_IDS.some(id => leg.values && leg.values[id].trim() !== leg.initial[id]);
+}
+
+function markEditedLegs() {
+  stashLeg();
+  [...$('legButtons').children].forEach((btn, i) => btn.classList.toggle('edited', legEdited(legs[i])));
+}
+
+function selectLeg(i) {
+  stashLeg();
+  currentLeg = i;
+  currentSummary = legs[i].summary;
+  showStats(currentSummary);
+  applySportToForm(currentSummary, legs[i].sport);
+  Object.assign(initialValues, legs[i].initial);
+  FIELD_IDS.forEach(id => { $(id).value = legs[i].values[id]; });
+  const name = `leg ${i + 1} (${LEG_NAMES[legs[i].sport]})`;
+  $('statsLabel').textContent = 'Current ' + name;
+  $('editLabel').textContent = 'Edit ' + name;
+  [...$('legButtons').children].forEach((btn, n) => btn.setAttribute('aria-pressed', n === i));
+  updatePaceReadout();
+}
+
+function setUpLegs(newLegs) {
+  legs = [];
+  currentLeg = 0;
+  $('legPicker').hidden = !newLegs.length;
+  $('multiStartHint').hidden = !newLegs.length;
+  $('statsLabel').textContent = 'Current activity';
+  $('editLabel').textContent = 'Edit';
+  $('legButtons').replaceChildren();
+  if (!newLegs.length) return;
+
+  const prepared = newLegs.map(leg => {
+    populateFormFromSummary(leg.summary, leg.sport);
+    return { ...leg, values: readFields(), initial: { ...initialValues } };
+  });
+  prepared.forEach((leg, i) => {
+    const btn = document.createElement('button');
+    btn.className = 'leg-btn';
+    btn.textContent = `${i + 1}. ${LEG_NAMES[leg.sport]}`;
+    const sub = document.createElement('span');
+    sub.className = 'sub';
+    sub.textContent = `${distanceLabel(leg.summary.distance_km, leg.sport)} · ${leg.summary.duration || '—'}`;
+    btn.appendChild(sub);
+    btn.addEventListener('click', () => selectLeg(i));
+    $('legButtons').appendChild(btn);
+  });
+  // selectLeg() stashes the form into the current leg, so fill it with leg 1's.
+  FIELD_IDS.forEach(id => { $(id).value = prepared[0].values[id]; });
+  legs = prepared;
+  selectLeg(0);
+}
+
+FIELD_IDS.forEach(id => $(id).addEventListener('input', () => { if (legs.length) markEditedLegs(); }));
+
 // ------------------------------------------------------------ file loading
 
 function bytesToBase64(bytes) {
@@ -102,7 +264,7 @@ async function handleFile(file) {
     content = await file.text();
   }
 
-  const resultJson = webBridge.load(name, content);
+  const resultJson = webBridge.load(name, content, activityType === 'multisport');
   const result = JSON.parse(resultJson);
 
   if (!result.ok) {
@@ -113,37 +275,59 @@ async function handleFile(file) {
   }
 
   currentHandle = result.handle;
+  currentFile = file;
   currentFilename = name;
   currentSummary = result.summary;
 
   $('dropzoneText').textContent = 'Loaded: ' + name;
 
   const s = result.summary;
-  $('statDistance').textContent = s.distance_km.toFixed(2) + ' km';
-  $('statStart').textContent = s.start_time ? s.start_time.slice(11, 16) : '—';
-  $('statGain').textContent = s.elevation_gain_m != null ? Math.round(s.elevation_gain_m) + ' m' : '—';
-  $('statHr').textContent = s.avg_heart_rate != null ? Math.round(s.avg_heart_rate) : '—';
+  const multi = result.legs.length > 0;
+  legs = []; // forget the previous file's legs
 
-  $('statusLine').textContent = `${name} (${s.format.toUpperCase()}) · ${s.num_laps} laps · ${s.num_records} records · start ${s.start_time || 'unknown'}`;
+  $('statusLine').textContent = `${name} (${s.format.toUpperCase()}) · ${multi ? result.legs.length + ' legs · ' : ''}${s.num_laps} laps · ${s.num_records} records · start ${s.start_time || 'unknown'}`;
 
-  populateFormFromSummary(s);
+  if (multi && activityType !== 'multisport') {
+    showNotice(`This is a multisport file, so I've switched from ${TYPE_NAMES[activityType]} to Multisport.`);
+    showType('multisport');
+  } else if (!multi && activityType === 'multisport') {
+    showNotice('Only one activity was found in this file, so it will be edited as a whole.');
+  } else {
+    showNotice('');
+  }
+
+  originalStart = multi ? result.legs[0].summary.start_time : s.start_time;
+  resetStart();
+
+  showStats(s);
+  applySportToForm(s, activityType);
+  populateFormFromSummary(s, activityType);
+  setUpLegs(result.legs);
 
   $('saveBtn').disabled = false;
   $('previewBtn').disabled = false;
   $('resetBtn').disabled = false;
 
-  log(`Loaded ${name}: ${s.distance_km.toFixed(2)} km, ${s.num_laps} laps, ${s.num_records} records.`);
+  const km = multi ? result.legs.reduce((sum, leg) => sum + leg.summary.distance_km, 0) : s.distance_km;
+  log(`Loaded ${name}: ${km.toFixed(2)} km, ${multi ? result.legs.length + ' legs, ' : ''}${s.num_laps} laps, ${s.num_records} records.`);
 }
 
-const FIELD_IDS = ['f_distance', 'f_start', 'f_elevation', 'f_hr', 'f_duration', 'f_cadence', 'f_power', 'f_calories'];
-const initialValues = {}; // field id -> text the form was filled with
+function showStats(s) {
+  const swim = currentSport() === 'swim';
+  $('statDistance').textContent = distanceLabel(s.distance_km, currentSport());
+  $('statStart').textContent = s.start_time ? s.start_time.slice(11, 16) : '—';
+  $('statGain').previousElementSibling.textContent = swim ? 'pool' : 'gain';
+  if (swim) $('statGain').textContent = s.pool_length_m ? `${poolText(s)} ${poolUnit(s).name}` : '—';
+  else $('statGain').textContent = s.elevation_gain_m != null ? Math.round(s.elevation_gain_m) + ' m' : '—';
+  $('statDuration').textContent = s.duration || '—';
+}
 
-function populateFormFromSummary(s) {
-  $('f_distance').value = s.distance_km.toFixed(2);
-  $('f_start').value = s.start_time || '';
+function populateFormFromSummary(s, sport) {
+  $('f_distance').value = distanceText(s.distance_km, sport);
+  $('f_pool').value = poolText(s);
+  $('f_duration').value = s.duration || '';
   $('f_elevation').value = '0';
   $('f_hr').value = s.avg_heart_rate != null ? Math.round(s.avg_heart_rate) : '';
-  $('f_duration').value = s.duration || '';
   $('f_cadence').value = s.avg_cadence != null ? Math.round(s.avg_cadence) : '';
   $('f_power').value = s.avg_power != null ? Math.round(s.avg_power) : '';
   $('f_calories').value = s.calories != null ? Math.round(s.calories) : '';
@@ -154,10 +338,44 @@ function populateFormFromSummary(s) {
 // The form shows rounded values, so sending an untouched field back would
 // count as an edit (10.004 km -> 10.00 km). Untouched fields are sent blank,
 // which web_bridge.apply_edits treats as "no change".
-function editedValue(id) {
-  const value = $(id).value.trim();
-  return value === initialValues[id] ? '' : value;
+function editedValue(id, values = readFields(), initial = initialValues) {
+  const value = values[id].trim();
+  return value === initial[id] ? '' : value;
 }
+
+// ------------------------------------------------------ start time, advanced
+
+// Both work on the file's local time, so no time zone conversion is wanted.
+const startToMs = (text) => {
+  const iso = text.trim().replace(' ', 'T') + '.000Z';
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === iso ? ms : NaN;
+};
+const msToStart = (ms) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+const defaultStart = () => (originalStart ? msToStart(startToMs(originalStart) + START_SHIFT_S * 1000) : '');
+
+function resetStart() {
+  $('f_start').value = defaultStart();
+  $('f_start').disabled = !originalStart;
+  $('f_start').placeholder = originalStart ? 'YYYY-MM-DD HH:MM:SS' : 'Not in file';
+}
+
+// Seconds to move the activity by. NaN if the typed start time isn't valid.
+function startShift() {
+  const typed = $('f_start').value.trim();
+  if (!originalStart || !typed) return START_SHIFT_S;
+  return (startToMs(typed) - startToMs(originalStart)) / 1000;
+}
+
+// Flags edits that would otherwise be out of sight while Advanced is closed.
+function updateAdvancedMark() {
+  const hidden = hiddenFields(currentSport());
+  const start = $('f_start').value.trim();
+  $('advancedMark').hidden = !((start && start !== defaultStart())
+    || ADVANCED_IDS.some(id => !hidden.includes(id) && editedValue(id)));
+}
+
+[...ADVANCED_IDS, 'f_start'].forEach(id => $(id).addEventListener('input', updateAdvancedMark));
 
 // -------------------------------------------------------- live pace/speed
 
@@ -171,12 +389,14 @@ function parseDuration(text) {
   return parts.reduce((total, p) => total * 60 + Number(p), 0) * 60 + Number(secs);
 }
 
-function formatPace(km, seconds) {
-  const total = Math.round(seconds / km);
+// Swims are paced per 100 m, everything else per km.
+function formatPace(km, seconds, sport) {
+  const swim = sport === 'swim';
+  const total = Math.round(seconds / km / (swim ? 10 : 1));
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
   const ss = String(total % 60).padStart(2, '0');
-  return (h ? `${h}:${String(m).padStart(2, '0')}` : m) + `:${ss} /km`;
+  return (h ? `${h}:${String(m).padStart(2, '0')}` : m) + `:${ss} ${swim ? '/100m' : '/km'}`;
 }
 
 function formatSpeed(km, seconds) {
@@ -186,14 +406,17 @@ function formatSpeed(km, seconds) {
 function updatePaceReadout() {
   const s = currentSummary;
   if (!s) return;
+  updateAdvancedMark();
   $('paceReadout').hidden = false;
+  const sport = currentSport();
+  $('paceRow').hidden = sport === 'ride'; // rides go by speed alone
 
   // A blank or untouched field means "no change", so use the file's own value.
   const distText = editedValue('f_distance');
   const durText = editedValue('f_duration');
   const oldKm = s.distance_km;
   const oldSecs = s.duration ? parseDuration(s.duration) : null;
-  const km = distText ? Number(distText) : oldKm;
+  const km = distText ? distanceToKm(distText, sport) : oldKm;
   const secs = durText ? parseDuration(durText) : oldSecs;
 
   const usable = (d, t) => Number.isFinite(d) && d > 0 && Number.isFinite(t) && t > 0;
@@ -202,32 +425,66 @@ function updatePaceReadout() {
   const hasNew = hasOld && usable(km, secs);
 
   for (const [id, format] of [['paceValue', formatPace], ['speedValue', formatSpeed]]) {
-    const before = hasOld ? format(oldKm, oldSecs) : null;
-    const after = hasNew ? format(km, secs) : '—';
+    const before = hasOld ? format(oldKm, oldSecs, sport) : null;
+    const after = hasNew ? format(km, secs, sport) : '—';
     const changed = hasNew && after !== before;
     $(id).textContent = changed ? `${before} → ${after}` : after;
     $(id).classList.toggle('changed', changed);
   }
 }
 
-['f_distance', 'f_duration'].forEach(id => $(id).addEventListener('input', updatePaceReadout));
+// The lengths swum stay the same, so distance follows the pool length. It can
+// still be changed by hand afterwards.
+function updateDistanceFromPool() {
+  const s = currentSummary;
+  if (!s || !s.pool_length_m) return;
+  const typed = editedValue('f_pool');
+  const ratio = typed ? Number(typed) * poolUnit(s).metres / s.pool_length_m : 1;
+  if (!Number.isFinite(ratio) || ratio <= 0) return;
+  $('f_distance').value = typed ? distanceText(s.distance_km * ratio, 'swim') : initialValues.f_distance;
+}
+
+$('f_pool').addEventListener('input', updateDistanceFromPool);
+['f_distance', 'f_duration', 'f_pool'].forEach(id => $(id).addEventListener('input', updatePaceReadout));
+
+function editsFrom(values, initial, sport, summary) {
+  values = { ...values };
+  hiddenFields(sport).forEach(id => { values[id] = ''; });
+  // Text that isn't a number is passed on as it is, for the engine to reject.
+  const convert = (id, toEngineUnit) => {
+    const text = editedValue(id, values, initial);
+    const n = toEngineUnit(text);
+    return text && Number.isFinite(n) ? String(n) : text;
+  };
+  return {
+    distance_km: convert('f_distance', t => distanceToKm(t, sport)),
+    pool_length_m: convert('f_pool', t => Number(t) * poolUnit(summary).metres),
+    duration: editedValue('f_duration', values, initial),
+    elevation_m: editedValue('f_elevation', values, initial),
+    heart_rate: editedValue('f_hr', values, initial),
+    cadence: editedValue('f_cadence', values, initial),
+    power: editedValue('f_power', values, initial),
+    calories: editedValue('f_calories', values, initial),
+  };
+}
 
 function collectEdits() {
+  if (!legs.length) {
+    return { ...editsFrom(readFields(), initialValues, activityType, currentSummary), start_shift_s: startShift() };
+  }
+  stashLeg();
   return {
-    distance_km: editedValue('f_distance'),
-    start_time: editedValue('f_start'),
-    elevation_m: editedValue('f_elevation'),
-    heart_rate: editedValue('f_hr'),
-    duration: editedValue('f_duration'),
-    cadence: editedValue('f_cadence'),
-    power: editedValue('f_power'),
-    calories: editedValue('f_calories'),
+    start_shift_s: startShift(),
+    legs: legs.map(leg => editsFrom(leg.values, leg.initial, leg.sport, leg.summary)),
   };
 }
 
 function applyEdits() {
   if (!currentHandle) return null;
   const edits = collectEdits();
+  if (Number.isNaN(edits.start_shift_s)) {
+    return { ok: false, error: 'the start time must look like 2026-01-31 09:30:00.' };
+  }
   const resultJson = webBridge.apply_edits(currentHandle, JSON.stringify(edits));
   return JSON.parse(resultJson);
 }
@@ -256,7 +513,12 @@ $('dropzone').addEventListener('drop', (e) => {
 });
 
 $('resetBtn').addEventListener('click', () => {
-  if (currentSummary) populateFormFromSummary(currentSummary);
+  if (!currentSummary) return;
+  // Multisport: resets the leg on screen, plus the shared start time.
+  resetStart();
+  FIELD_IDS.forEach(id => { $(id).value = initialValues[id]; });
+  updatePaceReadout();
+  if (legs.length) markEditedLegs();
 });
 
 $('saveBtn').addEventListener('click', () => {

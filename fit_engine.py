@@ -13,6 +13,7 @@ This does NOT change the size of the file - only field values are overwritten
 in place, so message layout/offsets never move.
 """
 
+import bisect
 import struct
 import math
 import datetime
@@ -145,6 +146,7 @@ def get_summary(data, records):
     summary = {
         'total_distance_m': None, 'start_raw': None, 'tz_offset_s': 0,
         'num_records': 0, 'num_laps': 0, 'sport': None, 'duration_s': None, 'calories': None,
+        'pool_length_m': None, 'pool_in_yards': False,
     }
     sessions = [r for r in records if r['global_num'] == 18]
     laps = [r for r in records if r['global_num'] == 19]
@@ -165,6 +167,12 @@ def get_summary(data, records):
                 summary['duration_s'] = decode_field(data, foff, fsize, ftype, s['endian']) / 1000.0
             if fnum == 11 and fsize == 2:
                 summary['calories'] = decode_field(data, foff, fsize, ftype, s['endian'])
+            if fnum == 44 and ftype == 0x84 and fsize == 2:
+                pool = decode_field(data, foff, fsize, ftype, s['endian'])
+                if pool not in (0, 0xFFFF):
+                    summary['pool_length_m'] = pool / 100.0  # always metres...
+            if fnum == 46 and fsize == 1:
+                summary['pool_in_yards'] = data[foff] == 1  # ...but may be shown in yards
 
     if acts:
         a = acts[0]
@@ -197,52 +205,95 @@ def local_dt_to_raw(dt_naive_local, tz_offset_s):
     return int(round(total_local_epoch - tz_offset_s))
 
 
-def apply_distance_scale(data, records, ratio):
-    """Multiply every distance-bearing field (record.distance, lap/session.total_distance)
-    by `ratio`, in place. Returns number of fields changed."""
+# Which fields hold what, as {message number: field numbers}. Messages: 0 file_id,
+# 18 session, 19 lap, 20 record, 34 activity, 101 length (one pool length),
+# 162 timestamp_correlation, 312 split and 313 split_summary (Garmin's run splits).
+DISTANCE_FIELDS = {18: (9,), 19: (9,), 20: (5,), 312: (3,), 313: (5, 60)}
+TIMER_FIELDS = {18: (7, 8, 59, 78), 19: (7, 8, 52, 70), 101: (3, 4),
+                312: (1, 2, 78, 110), 313: (4, 65, 77, 101)}
+SPEED_FIELDS = {18: (14, 15, 124, 125, 211), 19: (13, 14, 110, 111, 161), 20: (6, 73),
+                101: (6,), 312: (4, 25, 93), 313: (6, 7, 71)}
+# UTC times, besides the timestamp (253) that any message can have.
+TIME_FIELDS = {0: (4,), 18: (2,), 19: (2,), 101: (2,), 312: (9, 27), 313: (79,)}
+# Times on another clock, such as local time, kept at the same offset from UTC.
+OFFSET_TIME_FIELDS = {34: (5,), 162: (1, 3)}
+
+
+def _get_u32(data, r, fnum):
+    """Value of a uint32 field, or None if it's missing or marked invalid."""
+    for (num, foff, fsize, ftype) in r['field_offsets']:
+        if num == fnum and ftype == 0x86 and fsize == 4:
+            v = struct.unpack_from(r['endian'] + 'I', data, foff)[0]
+            return None if v == 0xFFFFFFFF else v
+    return None
+
+
+def _set_u32(data, r, fnum, value):
+    for (num, foff, fsize, ftype) in r['field_offsets']:
+        if num == fnum and ftype == 0x86 and fsize == 4:
+            struct.pack_into(r['endian'] + 'I', data, foff, max(0, min(int(round(value)), 0xFFFFFFFE)))
+            return 1
+    return 0
+
+
+def _scale_fields(data, records, fields, ratio):
+    """Multiplies every uint16/uint32 field listed in `fields` by `ratio`, in
+    place, leaving zero and invalid values alone. Returns count changed."""
     changed = 0
     for r in records:
-        endian = r['endian']
-        is_record = r['global_num'] == 20
-        is_lap_or_session = r['global_num'] in (18, 19)
+        fnums = fields.get(r['global_num'], ())
         for (fnum, foff, fsize, ftype) in r['field_offsets']:
-            target = (is_record and fnum == 5) or (is_lap_or_session and fnum == 9)
-            if not target or ftype != 0x86 or fsize != 4:
+            if fnum not in fnums:
                 continue
-            current = struct.unpack_from(endian + 'I', data, foff)[0]
-            if current in (0, 0xFFFFFFFF):
+            if ftype == 0x84 and fsize == 2:
+                fmt, invalid = r['endian'] + 'H', 0xFFFF
+            elif ftype == 0x86 and fsize == 4:
+                fmt, invalid = r['endian'] + 'I', 0xFFFFFFFF
+            else:
                 continue
-            new_val = int(round(current * ratio))
-            new_val = max(0, min(new_val, 0xFFFFFFFE))
-            struct.pack_into(endian + 'I', data, foff, new_val)
+            current = struct.unpack_from(fmt, data, foff)[0]
+            if current in (0, invalid):
+                continue
+            struct.pack_into(fmt, data, foff, max(0, min(int(round(current * ratio)), invalid - 1)))
             changed += 1
     return changed
+
+
+def _map_times(data, records, fn):
+    """Replaces every UTC time t in the file with fn(t). Returns count changed."""
+    changed = 0
+    for r in records:
+        gnum = r['global_num']
+        utc = _get_u32(data, r, 253)
+        if utc is not None:
+            for fnum in OFFSET_TIME_FIELDS.get(gnum, ()):
+                other = _get_u32(data, r, fnum)
+                if other:
+                    changed += _set_u32(data, r, fnum, fn(utc) + (other - utc))
+        for fnum in (253,) + TIME_FIELDS.get(gnum, ()):
+            t = _get_u32(data, r, fnum)
+            if t:
+                changed += _set_u32(data, r, fnum, fn(t))
+    return changed
+
+
+def apply_distance_scale(data, records, ratio):
+    """Multiply every distance field (points, laps, session, splits) by `ratio`,
+    in place, and every speed too, since the time taken doesn't change.
+    Returns number of fields changed."""
+    return (_scale_fields(data, records, DISTANCE_FIELDS, ratio)
+            + _scale_fields(data, records, SPEED_FIELDS, ratio))
+
+
+def has_compressed_timestamps(data, records):
+    """Some devices store a record's time as just the low 5 bits of its
+    timestamp. Such files can only be shifted by a multiple of 32 seconds."""
+    return any(data[r['offset']] & 0x80 for r in records)
 
 
 def apply_time_shift(data, records, shift_seconds):
-    """Shift every timestamp-like field by shift_seconds, in place. Returns count changed."""
-    changed = 0
-    for r in records:
-        endian = r['endian']
-        gnum = r['global_num']
-        for (fnum, foff, fsize, ftype) in r['field_offsets']:
-            is_timestamp = fnum == 253
-            is_start_time = gnum in (18, 19) and fnum == 2
-            is_local_timestamp = gnum == 34 and fnum == 5
-            is_time_created = gnum == 0 and fnum == 4
-            if not (is_timestamp or is_start_time or is_local_timestamp or is_time_created):
-                continue
-            if ftype != 0x86 or fsize != 4:
-                continue
-            current = struct.unpack_from(endian + 'I', data, foff)[0]
-            if current in (0, 0xFFFFFFFF):
-                continue
-            new_val = current + shift_seconds
-            if new_val < 0:
-                continue
-            struct.pack_into(endian + 'I', data, foff, new_val)
-            changed += 1
-    return changed
+    """Shift every time in the file by shift_seconds, in place. Returns count changed."""
+    return _map_times(data, records, lambda t: t + shift_seconds)
 
 
 def apply_altitude_shift(data, records, delta_m):
@@ -358,31 +409,23 @@ def _recompute_hr_aggregates(data, records):
         write_avg_max(lap, 15, 16, lap_hrs)
 
 
-def apply_speed_scale(data, records, ratio):
-    """Scale every record's speed / enhanced_speed field by `ratio`. Does NOT touch
-    lap/session summary stats - Strava (and most tools) derive average pace/speed
-    from distance and elapsed time, which are left untouched, so nothing there
-    needs reconciling. Returns count of fields changed."""
+def apply_pool_length(data, records, new_length_m):
+    """Sets a pool swim's pool length. The distance, and the speeds with it, is
+    a separate edit (apply_distance_scale). Returns count changed."""
+    raw = int(round(new_length_m * 100))
+    if not 0 < raw < 0xFFFF:
+        raise ValueError("Pool length must be between 0 and 655 m.")
     changed = 0
     for r in records:
-        if r['global_num'] != 20:
+        if r['global_num'] != 18:
             continue
-        endian = r['endian']
         for (fnum, foff, fsize, ftype) in r['field_offsets']:
-            if fnum == 6 and ftype == 0x84 and fsize == 2:
-                fmt = endian + 'H'
-                invalid, maxval = 0xFFFF, 0xFFFE
-            elif fnum == 73 and ftype == 0x86 and fsize == 4:
-                fmt = endian + 'I'
-                invalid, maxval = 0xFFFFFFFF, 0xFFFFFFFE
-            else:
+            if fnum != 44 or ftype != 0x84 or fsize != 2:
                 continue
-            current = struct.unpack_from(fmt, data, foff)[0]
-            if current == invalid:
+            old = struct.unpack_from(r['endian'] + 'H', data, foff)[0]
+            if old in (0, 0xFFFF):
                 continue
-            new_val = int(round(current * ratio))
-            new_val = max(0, min(new_val, maxval))
-            struct.pack_into(fmt, data, foff, new_val)
+            struct.pack_into(r['endian'] + 'H', data, foff, raw)
             changed += 1
     return changed
 
@@ -595,47 +638,186 @@ def apply_calories_scale(data, records, ratio):
     return changed
 
 
+def _scale_timers(data, records, part, ratio):
+    """Scales the elapsed/timer totals and speeds of `part` (all of `records`,
+    or one leg of them) for a duration change, and updates the activity's
+    overall timer to match. Returns count changed."""
+    timers = [_get_u32(data, r, 8) or 0 for r in part if r['global_num'] == 18]
+    changed = _scale_fields(data, part, TIMER_FIELDS, ratio)
+    for r in records:
+        total = _get_u32(data, r, 0) if r['global_num'] == 34 else None
+        if total:  # activity.total_timer_time
+            changed += _set_u32(data, r, 0, total + sum(timers) * (ratio - 1))
+    if ratio > 0:
+        changed += _scale_fields(data, part, SPEED_FIELDS, 1.0 / ratio)
+    return changed
+
+
 def apply_duration_scale(data, records, ratio, start_raw):
     """Stretches or compresses the whole activity's timing by `ratio`,
     anchored at `start_raw` (the activity's own start instant never moves).
-    Scales total_elapsed_time/total_timer_time on session+lap directly, and
-    scales every timestamp's distance-from-start by the same ratio so
-    lap splits and the GPS timeline stay internally consistent. Also scales
-    every record's stored speed by 1/ratio, since distance is unchanged but
-    time isn't - keeping the speed data physically consistent with the new
-    pacing. Returns count of fields changed (across all of the above)."""
-    changed = 0
+    Every time's distance from the start is scaled by the same ratio, so laps,
+    splits and the GPS timeline stay consistent, and speeds are scaled by
+    1/ratio, since distance is unchanged but time isn't. Returns count of
+    fields changed."""
+    changed = _map_times(data, records, lambda t: start_raw + int(round((t - start_raw) * ratio)))
+    return changed + _scale_timers(data, records, records, ratio)
+
+
+# ------------------------------------------------------------- multisport
+# A multisport file (e.g. a triathlon) has one session message per leg,
+# transitions included. A "leg" here is the list of that leg's own session,
+# lap, record, length and split messages, so the apply_* functions above can be
+# pointed at a single leg by passing it as `records`. Distance and duration
+# need the versions below, because changing one leg affects the later ones.
+
+SPORT_NAMES = {0: 'other', 1: 'run', 2: 'ride', 3: 'transition', 5: 'swim', 11: 'walk', 17: 'hike'}
+_MULTISPORT = 18
+
+
+def _sport_num(data, session):
+    for (num, foff, fsize, ftype) in session['field_offsets']:
+        if num == 5 and fsize == 1:
+            return data[foff]
+    return None
+
+
+def _leg_session(leg):
+    return next(r for r in leg if r['global_num'] == 18)
+
+
+def leg_sport(data, leg):
+    return SPORT_NAMES.get(_sport_num(data, _leg_session(leg)), 'other')
+
+
+def find_legs(data, records):
+    """Splits the file into legs, in time order. Returns [] unless the file
+    has more than one session."""
+    sessions = [r for r in records if r['global_num'] == 18]
+    if len(sessions) < 2:
+        return []
+    starts = [_get_u32(data, s, 2) for s in sessions]
+    if (None in starts or len(set(starts)) != len(starts)
+            or any(_sport_num(data, s) == _MULTISPORT for s in sessions)):
+        raise FitParseError("This multisport file's legs overlap or have no start time, which isn't supported.")
+
+    sessions = [s for _, s in sorted(zip(starts, sessions), key=lambda p: p[0])]
+    starts.sort()
+    legs = [[s] for s in sessions]
+
+    def leg_at(t):
+        return max(0, bisect.bisect_right(starts, t) - 1)
+
     for r in records:
-        endian = r['endian']
-        gnum = r['global_num']
-        for (fnum, foff, fsize, ftype) in r['field_offsets']:
-            if ftype != 0x86 or fsize != 4:
-                continue
-            is_timestamp = fnum == 253
-            is_start_time = gnum in (18, 19) and fnum == 2
-            is_local_timestamp = gnum == 34 and fnum == 5
-            is_time_created = gnum == 0 and fnum == 4
-            is_elapsed_or_timer = gnum in (18, 19) and fnum in (7, 8)
+        if r['global_num'] in (19, 101, 312, 313):  # everything else that belongs to a leg
+            t = _get_u32(data, r, TIME_FIELDS[r['global_num']][0])
+            if t is not None:
+                legs[leg_at(t)].append(r)
 
-            current = struct.unpack_from(endian + 'I', data, foff)[0]
-            if current in (0, 0xFFFFFFFF):
-                continue
+    recs = [r for r in records if r['global_num'] == 20]
+    t = starts[0]
+    for n, r in enumerate(recs):
+        ts = _get_u32(data, r, 253)
+        t = t if ts is None else ts
+        i = leg_at(t)
+        if i > 0 and t == starts[i] and n + 1 < len(recs):
+            # Legs can share their boundary second. If distance drops right
+            # after this record, it's the last one of the previous leg.
+            here, following = _get_u32(data, r, 5), _get_u32(data, recs[n + 1], 5)
+            if here is not None and following is not None and following < here:
+                i -= 1
+        legs[i].append(r)
+    return legs
 
-            if is_elapsed_or_timer:
-                new_val = max(0, int(round(current * ratio)))
-                struct.pack_into(endian + 'I', data, foff, new_val)
-                changed += 1
-            elif is_timestamp or is_start_time or is_local_timestamp or is_time_created:
-                delta = current - start_raw
-                new_val = start_raw + int(round(delta * ratio))
-                if new_val < 0:
-                    continue
-                struct.pack_into(endian + 'I', data, foff, new_val)
-                changed += 1
 
-    if ratio > 0:
-        changed += apply_speed_scale(data, records, 1.0 / ratio)
+def _leg_last_distance(data, leg):
+    dists = [_get_u32(data, r, 5) for r in leg if r['global_num'] == 20]
+    return max((d for d in dists if d is not None), default=None)
+
+
+def _leg_distance_base(data, legs, i):
+    """Record distance at which leg i begins. Devices either restart distance
+    at 0 for each leg or keep one running total across the whole activity."""
+    last = _leg_last_distance(data, legs[i])
+    earlier = [_leg_last_distance(data, leg) for leg in legs[:i]]
+    prev = max((d for d in earlier[-1:] if d is not None), default=None)
+    if prev is None:
+        prev = max((d for d in earlier if d is not None), default=0)
+    if last is None or last < prev:
+        return 0
+    total = _get_u32(data, _leg_session(legs[i]), 9) or 0
+    return prev if abs(last - (prev + total)) < abs(last - total) else 0
+
+
+def get_leg_summary(data, records, legs, i):
+    leg = legs[i]
+    summary = get_summary(data, leg + [r for r in records if r['global_num'] == 34])
+    session = _leg_session(leg)
+    if _get_u32(data, session, 9) is None:
+        summary['total_distance_m'] = None
+    if _get_u32(data, session, 7) is None:
+        summary['duration_s'] = None
+    if summary['calories'] == 0xFFFF:
+        summary['calories'] = None
+    return summary
+
+
+def extract_leg_profile(data, legs, i):
+    """Same as extract_route_and_profile, with distance measured from the
+    start of the leg."""
+    base = _leg_distance_base(data, legs, i)
+    valid = [r for r in legs[i] if r['global_num'] == 20 and _get_u32(data, r, 5) is not None]
+    out = extract_route_and_profile(data, valid)
+    out['distance_m'] = [d - base / 100.0 for d in out['distance_m']]
+    return out
+
+
+def apply_leg_distance_scale(data, legs, i, ratio):
+    bases = [_leg_distance_base(data, legs, j) for j in range(len(legs))]
+    base = bases[i]
+    delta = ((_leg_last_distance(data, legs[i]) or base) - base) * (ratio - 1)
+    changed = 0
+    for r in legs[i]:
+        if r['global_num'] == 20:
+            d = _get_u32(data, r, 5)
+            if d is not None and d > base:
+                changed += _set_u32(data, r, 5, base + (d - base) * ratio)
+    totals = [r for r in legs[i] if r['global_num'] != 20]
+    changed += _scale_fields(data, totals, DISTANCE_FIELDS, ratio)
+    changed += _scale_fields(data, legs[i], SPEED_FIELDS, ratio)
+    # With a running total, every later leg moves along by the same amount.
+    for j in range(i + 1, len(legs)):
+        if bases[j] == 0:
+            continue
+        for r in legs[j]:
+            d = _get_u32(data, r, 5) if r['global_num'] == 20 else None
+            if d is not None:
+                changed += _set_u32(data, r, 5, d + delta)
     return changed
+
+
+def apply_leg_duration_scale(data, records, legs, i, ratio):
+    """Stretches or compresses one leg from its own start. Everything after
+    the leg moves earlier or later to match, so legs never overlap."""
+    if has_compressed_timestamps(data, records):
+        raise FitParseError("This file uses compressed timestamps, so a leg's duration can't be changed.")
+    session = _leg_session(legs[i])
+    start = _get_u32(data, session, 2)
+    end = start + (_get_u32(data, session, 7) or 0) / 1000.0
+    if i + 1 < len(legs):
+        end = min(end, _get_u32(data, _leg_session(legs[i + 1]), 2))
+    delta = int(round((end - start) * (ratio - 1)))
+
+    def remap(t):
+        if t <= start:
+            return t
+        if t >= end:
+            return t + delta
+        return start + int(round((t - start) * ratio))
+
+    changed = _map_times(data, records, remap)
+
+    return changed + _scale_timers(data, records, legs[i], ratio)
 
 
 def rewrite_crc(data, header_size, data_size):

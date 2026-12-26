@@ -1,8 +1,8 @@
 Strava Tax Fixer - Web Version (works on iPhone, Android, any browser)
 =========================================================================
 
-This is the same distance/time/elevation/heart-rate/duration/cadence/power/
-calories editor as the Windows desktop app, but running as a website
+This edits an activity's distance and duration (plus pool length for
+swims) like the Windows desktop app, but running as a website
 instead - so it works on your iPhone (or any phone/computer) with no app
 install, no App Store, and no ongoing cost.
 
@@ -42,11 +42,32 @@ route preview, which do need an internet connection each time since
 they're fetched from OpenStreetMap).
 
 
+Activity types and multisport files
+-------------------------------------------------------------------------
+When the app opens, pick what you're uploading: Run, Ride, Swim,
+Multisport or Something else. You can change it later with "Change". The
+choice sets how pace is shown (per km, per 100 m for swims, speed only
+for rides) and which fields you see; it does not change the sport stored
+in the file.
+
+Swims are edited in metres and also show pool length. Changing the pool
+length updates the distance to match, since the number of lengths stays
+the same. Only FIT files record a pool length.
+
+Open "Advanced" for start time, elevation, heart rate, cadence, power and
+calories (swims have no elevation or power).
+
+Multisport (triathlon, duathlon, brick) splits the file into its legs,
+transitions included, so you can edit each one separately. Changing a
+leg's duration moves the later legs earlier or later to match.
+
+
 What it does
 -------------------------------------------------------------------------
-Identical behavior to the desktop app - same distance, start time,
-elevation, heart rate, duration, cadence, power, and calories edits,
-same safety re-validation before you can save, same "never touches your
+Same edits as the desktop app, except that every saved copy starts 1
+minute earlier unless you set another start time under Advanced, so
+Strava doesn't reject it as a duplicate of the original. It has the same
+safety re-validation before you can save, same "never touches your
 original file" approach (it builds an edited copy and downloads that;
 the file you loaded is left alone). See the desktop app's README for the
 full explanation of what each field actually does to your file - it's
@@ -67,7 +88,7 @@ Limitations
   file, applying edits, saving - works fully offline once the page has
   loaded once.
 - Same format/field limitations as the desktop app (see its README):
-  single-session files, standard message layouts only, GPX has no
+  standard message layouts only, GPX has no
   power/calories concept, etc.
 - No drag-and-drop file picker on iPhone (that's a Mac/Windows-only
   browser feature) - tap the drop zone to open the normal file picker

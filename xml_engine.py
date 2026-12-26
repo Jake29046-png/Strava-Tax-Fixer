@@ -231,7 +231,63 @@ def _trackpoints(ctx):
 # ------------------------------------------------------------------ laps
 
 def _tcx_laps(ctx):
-    return _find_all(ctx.root, 'Lap')
+    # A multisport <Transition> has exactly the same structure as a <Lap>.
+    return [el for el in ctx.root.iter() if _localname(el.tag) in ('Lap', 'Transition')]
+
+
+# ------------------------------------------------------------- multisport
+
+def find_legs(ctx):
+    """Splits a multisport file into one Context per leg, sharing the same
+    XML elements, so every function here also works on a single leg and edits
+    show up in the full file. TCX legs are its activities and transitions;
+    GPX legs are its tracks. Returns [] unless there's more than one."""
+    names = ('Activity', 'Transition') if ctx.fmt == 'tcx' else ('trk',)
+    legs = [Context(ctx.fmt, None, el) for el in ctx.root.iter() if _localname(el.tag) in names]
+    timed = []
+    for leg in legs:
+        times = [p['time'] for p in _trackpoints(leg) if p['time'] is not None]
+        if times:
+            timed.append((min(times), max(times), leg))
+    timed.sort(key=lambda t: t[0])
+    if len(timed) < 2:
+        return []
+    if any(b[0] < a[1] for a, b in zip(timed, timed[1:])):
+        raise XmlParseError("This file's activities overlap in time, which isn't supported.")
+    legs = [leg for _, _, leg in timed]
+
+    if ctx.fmt == 'tcx':
+        prev_last = 0
+        for leg in legs:
+            dists = [p['dist'] for p in _trackpoints(leg) if p['dist'] is not None]
+            if dists and 0 < prev_last <= dists[0]:
+                raise XmlParseError("This file counts distance across all its legs, which isn't supported for TCX.")
+            prev_last = max(dists, default=0)
+    return legs
+
+
+def leg_sport(leg):
+    if _localname(leg.root.tag) == 'Transition':
+        return 'transition'
+    type_el = _find_child(leg.root, 'type')
+    text = (leg.root.get('Sport') or (type_el.text if type_el is not None else '') or '').lower()
+    for sport, words in (('run', ('run',)), ('ride', ('bik', 'cycl', 'ride')), ('swim', ('swim',)),
+                         ('transition', ('transition',)), ('walk', ('walk',)), ('hike', ('hik',))):
+        if any(w in text for w in words):
+            return sport
+    return 'other'
+
+
+def apply_leg_duration_scale(legs, i, ratio):
+    """Stretches or compresses one leg from its own start, then moves every
+    later leg by the time gained or lost, so legs never overlap."""
+    times = [p['time'] for p in _trackpoints(legs[i]) if p['time'] is not None]
+    span = (max(times) - min(times)).total_seconds()
+    changed = apply_duration_scale(legs[i], ratio, (min(times) - EPOCH).total_seconds())
+    delta = int(round(span * (ratio - 1)))
+    for later in legs[i + 1:]:
+        changed += apply_time_shift(later, delta)
+    return changed
 
 
 # ---------------------------------------------------------------- summary
