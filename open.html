@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Opening… — Strava Tax Fixer</title>
+<link rel="icon" href="app_icon.png">
+<style>
+  body {
+    margin: 0; min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 14px; padding: 20px; background: #21211F; color: #ECECE9;
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif; text-align: center;
+  }
+  a { color: #F74F00; }
+</style>
+</head>
+<body>
+<div id="message">Opening…</div>
+<a id="link" hidden>Continue</a>
+<script>
+// Phones open the Strava or Garmin app when a link to their site is tapped,
+// but the apps can't export files. Being forwarded by a page, instead of by a
+// tap, normally keeps the site in the browser.
+//
+// Only these pages can be opened, so this can't be used to forward elsewhere.
+const PAGES = {
+  'strava-activities': ['Strava', 'https://www.strava.com/athlete/training'],
+  'strava-account': ['Strava', 'https://www.strava.com/account'],
+  'garmin-activities': ['Garmin Connect', 'https://connect.garmin.com/app/activities'],
+  'garmin-export': ['Garmin', 'https://www.garmin.com/account/datamanagement/exportdata/'],
+};
+const key = new URLSearchParams(location.search).get('to');
+const message = document.getElementById('message');
+const link = document.getElementById('link');
+link.hidden = false;
+if (Object.hasOwn(PAGES, key)) {
+  const [name, url] = PAGES[key];
+  message.textContent = `Opening ${name}…`;
+  link.href = url;
+  setTimeout(() => location.replace(url), 300);
+} else {
+  message.textContent = "That link isn't one this page knows.";
+  link.textContent = 'Back to the instructions';
+  link.href = 'how-to-export.html';
+}
+</script>
+</body>
+</html>

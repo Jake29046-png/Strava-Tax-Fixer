@@ -98,8 +98,8 @@
     <div class="badge-row">
       <span class="badge">GPX</span><span class="badge">TCX</span><span class="badge">Original (often FIT)</span>
     </div>
-    <a class="open-btn" href="https://www.strava.com/athlete/training" target="_blank" rel="noopener">Open my Strava activities ↗</a>
-    <p class="open-hint">Strava asks you to sign in first if you aren't already. On a phone, if the Strava app opens instead, press and hold the button and open the link in your browser.</p>
+    <a class="open-btn" href="open.html?to=strava-activities" target="_blank" rel="noopener">Open my Strava activities ↗</a>
+    <p class="open-hint">Strava asks you to sign in first if you aren't already. If the Strava app still opens on your phone, go to strava.com in your browser instead.</p>
     <ol class="steps">
       <li>Use the button above, sign in if asked, then open the activity you want.</li>
       <li>On the activity page, find the <b>"···" (more) menu</b> — it's on the left side, below the activity title.</li>
@@ -116,8 +116,8 @@
     <div class="badge-row">
       <span class="badge">FIT</span><span class="badge">GPX</span><span class="badge">TCX</span>
     </div>
-    <a class="open-btn" href="https://connect.garmin.com/app/activities" target="_blank" rel="noopener">Open my Garmin activities ↗</a>
-    <p class="open-hint">Garmin asks you to sign in first if you aren't already. On a phone, if the Garmin Connect app opens instead, press and hold the button and open the link in your browser.</p>
+    <a class="open-btn" href="open.html?to=garmin-activities" target="_blank" rel="noopener">Open my Garmin activities ↗</a>
+    <p class="open-hint">Garmin asks you to sign in first if you aren't already. If the Garmin Connect app still opens on your phone, go to connect.garmin.com in your browser instead.</p>
     <ol class="steps">
       <li>Use the button above, sign in if asked, then open the activity you want.</li>
       <li>On the activity page, find the <b>gear/settings icon</b> in the upper-right corner.</li>
@@ -141,9 +141,9 @@
   <div class="bulk-card">
     <h3>Downloading everything at once</h3>
     <p><b>Strava:</b> Settings → "My Account" → "Get Started" under "Download your account" → "Request download". Strava emails you a link to a ZIP of every activity's original file.</p>
-    <a class="open-btn outline" href="https://www.strava.com/account" target="_blank" rel="noopener">Open Strava account settings ↗</a>
+    <a class="open-btn outline" href="open.html?to=strava-account" target="_blank" rel="noopener">Open Strava account settings ↗</a>
     <p><b>Garmin Connect:</b> click your username (top right) → "Account Settings" → "Export Your Data". Garmin prepares a full export, typically ready within 24–48 hours.</p>
-    <a class="open-btn outline" href="https://www.garmin.com/account/datamanagement/exportdata/" target="_blank" rel="noopener">Open Garmin data export ↗</a>
+    <a class="open-btn outline" href="open.html?to=garmin-export" target="_blank" rel="noopener">Open Garmin data export ↗</a>
   </div>
 
   <p class="note" style="margin-top:22px;">
@@ -152,5 +152,30 @@
     and drop it in.
   </p>
 </div>
+<script>
+// An iPhone home screen app keeps its sign-ins separate from Safari's, so Strava
+// and Garmin would ask people to sign in again. From the home screen app, open
+// the buttons in Safari itself, which remembers them. Apple doesn't document
+// x-safari- links, so if nothing opens, offer the normal link instead.
+if (navigator.standalone === true) {
+  for (const button of document.querySelectorAll('.open-btn')) {
+    const normal = button.href;
+    button.href = 'x-safari-' + normal;
+    button.removeAttribute('target');
+    button.addEventListener('click', () => setTimeout(() => {
+      if (document.hidden || button.nextElementSibling?.matches('.fallback')) return;
+      const p = document.createElement('p');
+      p.className = 'open-hint fallback';
+      const a = document.createElement('a');
+      a.href = normal;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = "Safari didn't open? Tap here instead";
+      p.append(a);
+      button.after(p);
+    }, 2000));
+  }
+}
+</script>
 </body>
 </html>
