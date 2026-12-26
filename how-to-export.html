@@ -56,6 +56,16 @@
     padding: 1px 6px; font-size: 12px; font-family: "SF Mono", Consolas, monospace;
   }
 
+  .open-btn {
+    display: block; background: var(--accent); color: var(--accent-text); text-align: center;
+    border-radius: 14px; padding: 12px 16px; font-size: 14px; font-weight: 700;
+  }
+  .open-btn:hover { background: #D6440A; text-decoration: none; }
+  .open-btn:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+  .open-btn.outline { background: transparent; color: var(--accent); border: 1.5px solid var(--accent); padding: 9px 14px; font-size: 13px; margin: 8px 0 16px; }
+  .open-btn.outline:last-child { margin-bottom: 0; }
+  .open-hint { font-size: 12px; color: var(--muted); line-height: 1.5; margin: 8px 0 16px; }
+
   hr.sep { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
   .note { font-size: 12px; color: var(--muted); line-height: 1.5; }
   .note b { color: #ddd; }
@@ -88,8 +98,10 @@
     <div class="badge-row">
       <span class="badge">GPX</span><span class="badge">TCX</span><span class="badge">Original (often FIT)</span>
     </div>
+    <a class="open-btn" href="https://www.strava.com/athlete/training" target="_blank" rel="noopener">Open my Strava activities ↗</a>
+    <p class="open-hint">Strava asks you to sign in first if you aren't already. On a phone, if the Strava app opens instead, press and hold the button and open the link in your browser.</p>
     <ol class="steps">
-      <li>Log in at <b>strava.com</b> and open the activity you want.</li>
+      <li>Use the button above, sign in if asked, then open the activity you want.</li>
       <li>On the activity page, find the <b>"···" (more) menu</b> — it's on the left side, below the activity title.</li>
       <li>For a GPX file, click <b>"Export GPX"</b>. It downloads immediately.</li>
       <li>For the richest data (heart rate, cadence, power), you want either <b>"Export Original"</b> from that same menu — this gives you the raw file your device recorded, usually .FIT — or a TCX file: Strava doesn't put TCX in the menu, but you can get one by adding <code>/export_tcx</code> to the end of the activity's URL and hitting enter (e.g. <code>strava.com/activities/12345678/export_tcx</code>).</li>
@@ -104,8 +116,10 @@
     <div class="badge-row">
       <span class="badge">FIT</span><span class="badge">GPX</span><span class="badge">TCX</span>
     </div>
+    <a class="open-btn" href="https://connect.garmin.com/app/activities" target="_blank" rel="noopener">Open my Garmin activities ↗</a>
+    <p class="open-hint">Garmin asks you to sign in first if you aren't already. On a phone, if the Garmin Connect app opens instead, press and hold the button and open the link in your browser.</p>
     <ol class="steps">
-      <li>Log in at <b>connect.garmin.com</b>, click <b>Activities</b> in the left menu, then open the activity you want.</li>
+      <li>Use the button above, sign in if asked, then open the activity you want.</li>
       <li>On the activity page, find the <b>gear/settings icon</b> in the upper-right corner.</li>
       <li>Click it to open a dropdown with four options: <b>Export Original</b> (the raw .FIT file — every data point your watch recorded), <b>Export to TCX</b>, <b>Export to GPX</b>, and Export to Google Earth (KML — not usable here).</li>
       <li>Pick the one you want and it downloads straight away.</li>
@@ -126,8 +140,10 @@
 
   <div class="bulk-card">
     <h3>Downloading everything at once</h3>
-    <p><b>Strava:</b> Account settings → "Download or Delete Your Account" → "Request Your Archive". Strava emails you a link to a ZIP of every activity's original file.</p>
+    <p><b>Strava:</b> Settings → "My Account" → "Get Started" under "Download your account" → "Request download". Strava emails you a link to a ZIP of every activity's original file.</p>
+    <a class="open-btn outline" href="https://www.strava.com/account" target="_blank" rel="noopener">Open Strava account settings ↗</a>
     <p><b>Garmin Connect:</b> click your username (top right) → "Account Settings" → "Export Your Data". Garmin prepares a full export, typically ready within 24–48 hours.</p>
+    <a class="open-btn outline" href="https://www.garmin.com/account/datamanagement/exportdata/" target="_blank" rel="noopener">Open Garmin data export ↗</a>
   </div>
 
   <p class="note" style="margin-top:22px;">
