@@ -228,7 +228,8 @@ def apply_edits(handle, edits_json):
       distance_km, start_time (YYYY-MM-DD HH:MM:SS), elevation_m,
       heart_rate, duration (HH:MM:SS/MM:SS/seconds), cadence, power, calories
 
-    Returns JSON: {ok, working_handle, changes: [...], profile} or
+    Returns JSON: {ok, working_handle, changes: [...], profile},
+    {ok, no_changes:true, profile} if nothing was edited, or
     {ok:false, error}."""
     try:
         fmt, ctx = _get(handle)
@@ -319,7 +320,8 @@ def apply_edits(handle, edits_json):
                 changes.append(f"calories: {current_cal:.0f} -> {target_cal:.0f} kcal ({n} fields)")
 
         if not changes:
-            return json.dumps({'ok': True, 'no_changes': True})
+            # Preview still needs a profile to draw the unedited activity.
+            return json.dumps({'ok': True, 'no_changes': True, 'profile': _build_profile_json(engine, ctx)})
 
         engine.validate(working)
 

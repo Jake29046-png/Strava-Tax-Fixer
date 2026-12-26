@@ -135,6 +135,9 @@ async function handleFile(file) {
   log(`Loaded ${name}: ${s.distance_km.toFixed(2)} km, ${s.num_laps} laps, ${s.num_records} records.`);
 }
 
+const FIELD_IDS = ['f_distance', 'f_start', 'f_elevation', 'f_hr', 'f_duration', 'f_cadence', 'f_power', 'f_calories'];
+const initialValues = {}; // field id -> text the form was filled with
+
 function populateFormFromSummary(s) {
   $('f_distance').value = s.distance_km.toFixed(2);
   $('f_start').value = s.start_time || '';
@@ -144,18 +147,81 @@ function populateFormFromSummary(s) {
   $('f_cadence').value = s.avg_cadence != null ? Math.round(s.avg_cadence) : '';
   $('f_power').value = s.avg_power != null ? Math.round(s.avg_power) : '';
   $('f_calories').value = s.calories != null ? Math.round(s.calories) : '';
+  FIELD_IDS.forEach(id => { initialValues[id] = $(id).value; });
+  updatePaceReadout();
 }
+
+// The form shows rounded values, so sending an untouched field back would
+// count as an edit (10.004 km -> 10.00 km). Untouched fields are sent blank,
+// which web_bridge.apply_edits treats as "no change".
+function editedValue(id) {
+  const value = $(id).value.trim();
+  return value === initialValues[id] ? '' : value;
+}
+
+// -------------------------------------------------------- live pace/speed
+
+// Accepts the same formats as web_bridge._parse_duration: HH:MM:SS, MM:SS,
+// or plain seconds. Returns seconds, or null if it isn't a valid duration.
+function parseDuration(text) {
+  const parts = text.trim().split(':').map(p => p.trim());
+  if (parts.length > 3) return null;
+  const secs = parts.pop();
+  if (!/^(\d+\.?\d*|\.\d+)$/.test(secs) || !parts.every(p => /^\d+$/.test(p))) return null;
+  return parts.reduce((total, p) => total * 60 + Number(p), 0) * 60 + Number(secs);
+}
+
+function formatPace(km, seconds) {
+  const total = Math.round(seconds / km);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const ss = String(total % 60).padStart(2, '0');
+  return (h ? `${h}:${String(m).padStart(2, '0')}` : m) + `:${ss} /km`;
+}
+
+function formatSpeed(km, seconds) {
+  return (km / (seconds / 3600)).toFixed(1) + ' km/h';
+}
+
+function updatePaceReadout() {
+  const s = currentSummary;
+  if (!s) return;
+  $('paceReadout').hidden = false;
+
+  // A blank or untouched field means "no change", so use the file's own value.
+  const distText = editedValue('f_distance');
+  const durText = editedValue('f_duration');
+  const oldKm = s.distance_km;
+  const oldSecs = s.duration ? parseDuration(s.duration) : null;
+  const km = distText ? Number(distText) : oldKm;
+  const secs = durText ? parseDuration(durText) : oldSecs;
+
+  const usable = (d, t) => Number.isFinite(d) && d > 0 && Number.isFinite(t) && t > 0;
+  // The engine can only rescale a distance/duration the file already has.
+  const hasOld = usable(oldKm, oldSecs);
+  const hasNew = hasOld && usable(km, secs);
+
+  for (const [id, format] of [['paceValue', formatPace], ['speedValue', formatSpeed]]) {
+    const before = hasOld ? format(oldKm, oldSecs) : null;
+    const after = hasNew ? format(km, secs) : '—';
+    const changed = hasNew && after !== before;
+    $(id).textContent = changed ? `${before} → ${after}` : after;
+    $(id).classList.toggle('changed', changed);
+  }
+}
+
+['f_distance', 'f_duration'].forEach(id => $(id).addEventListener('input', updatePaceReadout));
 
 function collectEdits() {
   return {
-    distance_km: $('f_distance').value,
-    start_time: $('f_start').value,
-    elevation_m: $('f_elevation').value,
-    heart_rate: $('f_hr').value,
-    duration: $('f_duration').value,
-    cadence: $('f_cadence').value,
-    power: $('f_power').value,
-    calories: $('f_calories').value,
+    distance_km: editedValue('f_distance'),
+    start_time: editedValue('f_start'),
+    elevation_m: editedValue('f_elevation'),
+    heart_rate: editedValue('f_hr'),
+    duration: editedValue('f_duration'),
+    cadence: editedValue('f_cadence'),
+    power: editedValue('f_power'),
+    calories: editedValue('f_calories'),
   };
 }
 
